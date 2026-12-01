@@ -1,0 +1,73 @@
+From e2ead2b4dd21b561a85ebd155ed887e4f3ad816e Mon Sep 17 00:00:00 2001
+From: HaeImAlan <me@haeimalan.com>
+Date: Tue, 1 Dec 2026 21:47:17 +0800
+Subject: [PATCH] Don't fire PlayerDropItemEvent for the give command's pickup
+ item
+
+The give command drops a fake one-item stack after filling the inventory,
+only for the pickup animation. Firing PlayerDropItemEvent for it let
+plugins that cancel drops put the fake item back into the inventory, so
+every give yielded one extra item (SPIGOT-2942). The real overflow drop
+for a full inventory still fires the event.
+
+diff --git a/src/main/java/net/minecraft/server/CommandGive.java b/src/main/java/net/minecraft/server/CommandGive.java
+index 24497230..9f046439 100644
+--- a/src/main/java/net/minecraft/server/CommandGive.java
++++ b/src/main/java/net/minecraft/server/CommandGive.java
+@@ -51,7 +51,7 @@ public class CommandGive extends CommandAbstract {
+             if (flag && itemstack.count <= 0) {
+                 itemstack.count = 1;
+                 icommandlistener.a(CommandObjectiveExecutor.EnumCommandResult.AFFECTED_ITEMS, i);
+-                entityitem = entityplayer.drop(itemstack, false);
++                entityitem = entityplayer.a(itemstack, false, false, false); // CubingPaper - SPIGOT-2942: the pickup-animation item is not a real drop, don't fire PlayerDropItemEvent
+                 if (entityitem != null) {
+                     entityitem.v();
+                 }
+@@ -79,4 +79,11 @@ public class CommandGive extends CommandAbstract {
+     public boolean isListStart(String[] astring, int i) {
+         return i == 0;
+     }
++
++    // CubingPaper start - fix compile error (bridge method lost in decompilation)
++    @Override
++    public int compareTo(ICommand o) {
++        return a(o);
++    }
++    // CubingPaper end
+ }
+diff --git a/src/main/java/net/minecraft/server/EntityHuman.java b/src/main/java/net/minecraft/server/EntityHuman.java
+index ecc34965..412de0b3 100644
+--- a/src/main/java/net/minecraft/server/EntityHuman.java
++++ b/src/main/java/net/minecraft/server/EntityHuman.java
+@@ -560,6 +560,12 @@ public abstract class EntityHuman extends EntityLiving {
+     }
+ 
+     public EntityItem a(ItemStack itemstack, boolean flag, boolean flag1) {
++        // CubingPaper start - SPIGOT-2942: let callers skip PlayerDropItemEvent
++        return this.a(itemstack, flag, flag1, true);
++    }
++
++    public EntityItem a(ItemStack itemstack, boolean flag, boolean flag1, boolean callEvent) {
++        // CubingPaper end
+         if (itemstack == null) {
+             return null;
+         } else if (itemstack.count == 0) {
+@@ -595,6 +601,7 @@ public abstract class EntityHuman extends EntityLiving {
+             }
+ 
+             // CraftBukkit start - fire PlayerDropItemEvent
++            if (callEvent) { // CubingPaper - SPIGOT-2942
+             Player player = (Player) this.getBukkitEntity();
+             CraftItem drop = new CraftItem(this.world.getServer(), entityitem);
+ 
+@@ -616,6 +623,7 @@ public abstract class EntityHuman extends EntityLiving {
+                 }
+                 return null;
+             }
++            } // CubingPaper
+             // CraftBukkit end
+ 
+             this.a(entityitem);
+-- 
+2.56.1.windows.1
+
