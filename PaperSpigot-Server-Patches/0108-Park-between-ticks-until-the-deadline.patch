@@ -1,0 +1,111 @@
+From: speedcubing <git@speedcubing.top>
+Subject: [PATCH] Park between ticks until the deadline
+
+The tick loop yields and polls every 100 microseconds even with no work.
+Use the same wait-until-deadline pattern as modern Paper's
+recordTaskExecutionTimeWhileWaiting, without changing when legacy 1.8
+queues are drained. Tasks in this event loop already unpark the server
+thread when submitted. Recheck the stop condition after polling: an
+empty poll ends the optional oversleep wait.
+
+Reference: https://github.com/PaperMC/Paper/blob/c1d8e97b24895ee8722544dec29077413015fc3c/paper-server/patches/sources/net/minecraft/server/MinecraftServer.java.patch#L715-L755
+
+diff --git a/src/main/java/dev/_2lstudios/flamepaper/tickloop/IAsyncHandler.java b/src/main/java/dev/_2lstudios/flamepaper/tickloop/IAsyncHandler.java
+--- a/src/main/java/dev/_2lstudios/flamepaper/tickloop/IAsyncHandler.java
++++ b/src/main/java/dev/_2lstudios/flamepaper/tickloop/IAsyncHandler.java
+@@ -113,22 +113,20 @@ public abstract class IAsyncHandler<R extends Runnable> implements Executor {
+         ++this.terminateCount;
+ 
+         try {
+             while (!stopCondition.getAsBoolean()) {
+-                if (!this.drawRunnable()) {
++                // Polling can clear the condition that allowed us to wait.
++                if (!this.drawRunnable() && !stopCondition.getAsBoolean()) {
+                     this.waitForRuns();
+                 }
+             }
+         } finally {
+             --this.terminateCount;
+         }
+ 
+     }
+ 
+-    protected void waitForRuns() {
+-        Thread.yield();
+-        LockSupport.parkNanos("waiting for tasks", 100000L);
+-    }
++    protected abstract void waitForRuns();
+ 
+     protected void doRunnable(R task) {
+         try {
+             task.run();
+diff --git a/src/main/java/net/minecraft/server/MinecraftServer.java b/src/main/java/net/minecraft/server/MinecraftServer.java
+--- a/src/main/java/net/minecraft/server/MinecraftServer.java
++++ b/src/main/java/net/minecraft/server/MinecraftServer.java
+@@ -33,6 +33,7 @@ import java.util.UUID;
+ import java.util.concurrent.Callable;
+ import java.util.concurrent.Executors;
+ import java.util.concurrent.FutureTask;
++import java.util.concurrent.locks.LockSupport;
+ import javax.imageio.ImageIO;
+ import org.apache.commons.lang3.Validate;
+ import org.apache.logging.log4j.LogManager;
+@@ -693,7 +694,13 @@ public abstract class MinecraftServer extends dev._2lstudios.flamepaper.tickloop.
+     protected void waitUntilNextTick() {
+         this.controlTerminate(() -> !this.canSleepForTickNoOversleep());
+     }
+ 
++    @Override
++    protected void waitForRuns() {
++        long deadlineMillis = this.isOversleep ? this.delayedTasksMaxNextTickTime : this.nextTickTime;
++        LockSupport.parkNanos("waiting for tasks", deadlineMillis * 1_000_000L - getNanos());
++    }
++
+     @Override
+     protected dev._2lstudios.flamepaper.tickloop.TasksPerTick packUpRunnable(Runnable runnable) {
+         // anything that does try to post to main during watchdog crash, run on watchdog
+diff --git a/src/test/java/dev/_2lstudios/flamepaper/tickloop/IAsyncHandlerTest.java b/src/test/java/dev/_2lstudios/flamepaper/tickloop/IAsyncHandlerTest.java
+new file mode 100644
+--- /dev/null
++++ b/src/test/java/dev/_2lstudios/flamepaper/tickloop/IAsyncHandlerTest.java
+@@ -0,0 +1,40 @@
++package dev._2lstudios.flamepaper.tickloop;
++
++import org.junit.Test;
++
++import static org.junit.Assert.fail;
++
++public class IAsyncHandlerTest {
++    @Test
++    public void emptyPollEndsOversleepWithoutParking() {
++        class Handler extends IAsyncHandler<Runnable> {
++            boolean finished;
++
++            Handler() {
++                super("test");
++            }
++
++            @Override
++            public boolean drawRunnable() {
++                this.finished = true;
++                return false;
++            }
++
++            @Override
++            protected void waitForRuns() {
++                fail("The handler tried to park after polling ended the wait");
++            }
++
++            @Override
++            protected Runnable packUpRunnable(Runnable runnable) { return runnable; }
++
++            @Override
++            protected boolean shouldRun(Runnable runnable) { return true; }
++
++            @Override
++            protected Thread getMainThread() { return Thread.currentThread(); }
++        }
++        Handler handler = new Handler();
++        handler.controlTerminate(() -> handler.finished);
++    }
++}
