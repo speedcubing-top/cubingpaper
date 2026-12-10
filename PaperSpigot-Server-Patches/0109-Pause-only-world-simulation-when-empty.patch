@@ -10,7 +10,7 @@ update cleanup running without advancing world time.
 diff --git a/src/main/java/net/minecraft/server/MinecraftServer.java b/src/main/java/net/minecraft/server/MinecraftServer.java
 --- a/src/main/java/net/minecraft/server/MinecraftServer.java
 +++ b/src/main/java/net/minecraft/server/MinecraftServer.java
-@@ -760,41 +760,22 @@
+@@ -760,41 +760,33 @@
      protected void z() {}
  
 -    private int emptyTicks = 0;
@@ -62,13 +62,24 @@ diff --git a/src/main/java/net/minecraft/server/MinecraftServer.java b/src/main/
 +        return this.emptyTicks < pauseAfter;
 +    }
 +
++    private static void tickWorldWhileEmpty(WorldServer world) {
++        world.timings.doChunkUnload.startTiming();
++        world.chunkProvider.unloadChunks();
++        world.timings.doChunkUnload.stopTiming();
++        world.spigotConfig.antiXrayInstance.flushUpdates(world);
++        world.timings.doChunkGC.startTiming();
++        world.getWorld().processChunkGC();
++        world.timings.doChunkGC.stopTiming();
++        world.explosionDensityCache.clear();
++    }
++
 +    // FlamePaper start - Modern tick loop
 +    protected void A(java.util.function.BooleanSupplier shouldKeepTicking) throws ExceptionWorldConflict { // CraftBukkit - added throws
 +        org.spigotmc.WatchdogThread.tick(); // Spigot
          co.aikar.timings.TimingsManager.FULL_SERVER_TICK.startTiming(); // Spigot
          long i = System.nanoTime();
          isOversleep = true;
-@@ -908,12 +889,17 @@
+@@ -908,12 +900,17 @@
          SpigotTimings.timeUpdateTimer.stopTiming(); // Spigot
  
 +        final boolean simulateWorlds = this.shouldSimulateWorlds();
@@ -80,31 +91,9 @@ diff --git a/src/main/java/net/minecraft/server/MinecraftServer.java b/src/main/
              // if (i == 0 || this.getAllowNether()) {
                  WorldServer worldserver = this.worlds.get(i);
 +                if (!simulateWorlds) {
-+                    worldserver.tickWhileEmpty();
++                    tickWorldWhileEmpty(worldserver);
 +                    continue;
 +                }
  
                  this.methodProfiler.a(worldserver.getWorldData().getName());
                  /* Drop global time updates
-
-diff --git a/src/main/java/net/minecraft/server/WorldServer.java b/src/main/java/net/minecraft/server/WorldServer.java
---- a/src/main/java/net/minecraft/server/WorldServer.java
-+++ b/src/main/java/net/minecraft/server/WorldServer.java
-@@ -274,6 +274,17 @@
-         timings.doChunkGC.stopTiming(); // Spigot
-     }
- 
-+    void tickWhileEmpty() {
-+        timings.doChunkUnload.startTiming();
-+        this.chunkProvider.unloadChunks();
-+        timings.doChunkUnload.stopTiming();
-+        this.spigotConfig.antiXrayInstance.flushUpdates(this);
-+        timings.doChunkGC.startTiming();
-+        this.getWorld().processChunkGC();
-+        timings.doChunkGC.stopTiming();
-+        this.explosionDensityCache.clear();
-+    }
-+
-     public BiomeBase.BiomeMeta a(EnumCreatureType enumcreaturetype, BlockPosition blockposition) {
-         List list = this.N().getMobsFor(enumcreaturetype, blockposition);
- 
