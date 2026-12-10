@@ -1,0 +1,110 @@
+From: speedcubing <git@speedcubing.top>
+Subject: [PATCH] Pause only world simulation when empty
+
+Keep the main loop, synchronous login work, plugin scheduler, connection
+processing, chunk I/O and autosaves on their normal tick schedule. Skip
+world and entity simulation after the configured empty period and resume
+on the first tick with an online player. Keep chunk reclamation and block
+update cleanup running without advancing world time.
+
+diff --git a/src/main/java/net/minecraft/server/MinecraftServer.java b/src/main/java/net/minecraft/server/MinecraftServer.java
+--- a/src/main/java/net/minecraft/server/MinecraftServer.java
++++ b/src/main/java/net/minecraft/server/MinecraftServer.java
+@@ -760,41 +760,22 @@
+     protected void z() {}
+ 
+-    private int emptyTicks = 0;
+-    // FlamePaper start - Modern tick loop
+-    protected void A(java.util.function.BooleanSupplier shouldKeepTicking) throws ExceptionWorldConflict { // CraftBukkit - added throws
+-        // CubingPaper start - implement server sleep
+-        org.spigotmc.WatchdogThread.tick(); // Spigot
+-        int pauseWhenEmptySecondsTicks = top.speedcubing.cubingpaper.CubingPaperConfig.pauseWhenEmptySeconds * 20;
+-        if (pauseWhenEmptySecondsTicks > 0) {
+-            if (getPlayerList().getPlayerCount() == 0) {
+-                ++this.emptyTicks;
+-            } else {
+-                this.emptyTicks = 0;
+-            }
+-            if (this.emptyTicks >= pauseWhenEmptySecondsTicks) {
+-                if (this.emptyTicks == pauseWhenEmptySecondsTicks) {
+-                    LOGGER.info("Server empty for {} seconds, pausing", top.speedcubing.cubingpaper.CubingPaperConfig.pauseWhenEmptySeconds);
+-                    SpigotTimings.worldSaveTimer.startTiming(); // Spigot
+-                    this.methodProfiler.a("save");
+-                    this.v.savePlayers();
+-                    server.playerCommandState = true;
+-                    for (World world : worlds) {
+-                        world.getWorld().save(false);
+-                    }
+-                    server.playerCommandState = false;
+-                    this.methodProfiler.b();
+-                    SpigotTimings.worldSaveTimer.stopTiming();
+-                }
+-
+-                this.server.getScheduler().mainThreadHeartbeat();
+-
+-                // tick connections
+-                this.aq().c();
+-                ((DedicatedServer) this).aO();
+-                return;
+-            }
++    private long emptyTicks;
++
++    private boolean shouldSimulateWorlds() {
++        long pauseAfter = (long) top.speedcubing.cubingpaper.CubingPaperConfig.pauseWhenEmptySeconds * TPS;
++        if (pauseAfter <= 0 || this.getPlayerList().getPlayerCount() != 0) {
++            this.emptyTicks = 0;
++            return true;
+         }
+-        // CubingPaper end
++        if (this.emptyTicks < pauseAfter && ++this.emptyTicks == pauseAfter) {
++            LOGGER.info("Pausing world simulation while empty; server stays active");
++        }
++        return this.emptyTicks < pauseAfter;
++    }
++
++    // FlamePaper start - Modern tick loop
++    protected void A(java.util.function.BooleanSupplier shouldKeepTicking) throws ExceptionWorldConflict { // CraftBukkit - added throws
++        org.spigotmc.WatchdogThread.tick(); // Spigot
+         co.aikar.timings.TimingsManager.FULL_SERVER_TICK.startTiming(); // Spigot
+         long i = System.nanoTime();
+         isOversleep = true;
+@@ -908,12 +889,17 @@
+         SpigotTimings.timeUpdateTimer.stopTiming(); // Spigot
+ 
++        final boolean simulateWorlds = this.shouldSimulateWorlds();
+         int i;
+ 
+         for (i = 0; i < this.worlds.size(); ++i) {
+             long j = System.nanoTime();
+ 
+             // if (i == 0 || this.getAllowNether()) {
+                 WorldServer worldserver = this.worlds.get(i);
++                if (!simulateWorlds) {
++                    worldserver.tickWhileEmpty();
++                    continue;
++                }
+ 
+                 this.methodProfiler.a(worldserver.getWorldData().getName());
+                 /* Drop global time updates
+
+diff --git a/src/main/java/net/minecraft/server/WorldServer.java b/src/main/java/net/minecraft/server/WorldServer.java
+--- a/src/main/java/net/minecraft/server/WorldServer.java
++++ b/src/main/java/net/minecraft/server/WorldServer.java
+@@ -274,6 +274,17 @@
+         timings.doChunkGC.stopTiming(); // Spigot
+     }
+ 
++    void tickWhileEmpty() {
++        timings.doChunkUnload.startTiming();
++        this.chunkProvider.unloadChunks();
++        timings.doChunkUnload.stopTiming();
++        this.spigotConfig.antiXrayInstance.flushUpdates(this);
++        timings.doChunkGC.startTiming();
++        this.getWorld().processChunkGC();
++        timings.doChunkGC.stopTiming();
++        this.explosionDensityCache.clear();
++    }
++
+     public BiomeBase.BiomeMeta a(EnumCreatureType enumcreaturetype, BlockPosition blockposition) {
+         List list = this.N().getMobsFor(enumcreaturetype, blockposition);
+ 
