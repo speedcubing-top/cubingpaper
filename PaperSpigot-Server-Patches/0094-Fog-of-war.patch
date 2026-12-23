@@ -3,7 +3,7 @@ From: HaeImAlan <me@haeimalan.com>
 Date: Thu, 26 Nov 2026 10:53:23 +0800
 Subject: [PATCH] Fog of war
 
-Players are only tracked for viewers that could see them (anti-ESP), after VALORANT's fog of war. Both sides are swept over a lookahead of the viewer's ping plus two check intervals, along their momentum, and the viewer may look from a third person camera up to fogOfWar.camera-distance away (clipped at walls), so players are revealed before they can come into sight. Sounds, block effects and particles caused by a hidden player are not sent either. The rays run on fogOfWar.threads workers over a main thread snapshot; the main thread applies each result one check later. fogOfWar.log-interval-seconds logs per world statistics. Off by default: fogOfWar.enabled in cubing.yml.
+Players are only tracked for viewers that could see them (anti-ESP), after VALORANT's fog of war. Both sides are swept over a lookahead of the viewer's ping plus two check intervals, along their momentum, and the viewer may look from a third person camera up to fogOfWar.camera-distance away, all clipped at walls, so players are revealed before they can come into sight. Sounds, block effects and particles caused by a hidden player are not sent either. The rays run on fogOfWar.threads workers over a main thread snapshot; the main thread applies each result one check later. fogOfWar.log-interval-seconds logs per world statistics. Off by default: fogOfWar.enabled in cubing.yml.
 
 diff --git a/src/main/java/net/minecraft/server/EntityPlayer.java b/src/main/java/net/minecraft/server/EntityPlayer.java
 index 761559ae..34e802f1 100644
@@ -114,7 +114,7 @@ index 0b92f8d3..d6b7a1e2 100644
          public final long intervalNS;
 diff --git a/src/main/java/top/speedcubing/cubingpaper/fow/FogOfWar.java b/src/main/java/top/speedcubing/cubingpaper/fow/FogOfWar.java
 new file mode 100644
-index 00000000..6102eb15
+index 00000000..32f3fffc
 --- /dev/null
 +++ b/src/main/java/top/speedcubing/cubingpaper/fow/FogOfWar.java
 @@ -0,0 +1,238 @@
@@ -154,9 +154,9 @@ index 00000000..6102eb15
 + * lookahead, so a player flying out from behind an edge (knockback, a sprint-jump) is revealed early.</li>
 + * <li>a base growth of walking speed per tick covers turns and jumps the momentum does not show yet.</li>
 + * <li>third person (F5, free look): the server cannot tell, so the camera may be anywhere up to
-+ * fogOfWar.camera-distance (4 in 1.8) from the eye, in any direction. The camera cannot pass blocks, so every viewer
-+ * point is pulled back to just before the first wall between it and the eye. That clipping also keeps the grown
-+ * lookahead box from reaching through a wall the viewer hugs.</li>
++ * fogOfWar.camera-distance (4 in 1.8) from the eye, in any direction.</li>
++ * <li>walls: neither the camera nor a player passes blocks, so every viewer point is pulled back to just before the
++ * first wall between it and the eye, every target point to just before the first wall from the body's center.</li>
 + * </ul>
 + * No field of view: anything around the viewer counts, so FOV settings and mods change nothing.
 + * <p>
@@ -358,10 +358,10 @@ index 00000000..6102eb15
 +}
 diff --git a/src/main/java/top/speedcubing/cubingpaper/fow/FogOfWarJob.java b/src/main/java/top/speedcubing/cubingpaper/fow/FogOfWarJob.java
 new file mode 100644
-index 00000000..00f044a6
+index 00000000..3aa504c2
 --- /dev/null
 +++ b/src/main/java/top/speedcubing/cubingpaper/fow/FogOfWarJob.java
-@@ -0,0 +1,274 @@
+@@ -0,0 +1,286 @@
 +package top.speedcubing.cubingpaper.fow;
 +
 +import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
@@ -487,6 +487,9 @@ index 00000000..00f044a6
 +    private final class Scratch {
 +        private final double[] viewerPoints = new double[VIEWER_POINTS * 3];
 +        private final double[] targetPoints = new double[TARGET_POINTS * 3];
++        // the chunk of the last block looked up: the steps of a walk mostly stay in one. No chunk has x MIN_VALUE
++        private int chunkX = Integer.MIN_VALUE, chunkZ;
++        private Chunk chunk;
 +
 +        void run(int fromViewer, int toViewer) {
 +            for (int viewer = fromViewer; viewer < toViewer; viewer++) {
@@ -539,14 +542,19 @@ index 00000000..00f044a6
 +            }
 +
 +            for (int p = 3; p < VIEWER_POINTS * 3; p += 3) {
-+                clipFromEye(eyeX, eyeY, eyeZ, p);
++                clip(viewerPoints, p, eyeX, eyeY, eyeZ);
 +            }
 +        }
 +
 +        private boolean isVisibleFromViewerPoints(int target, int ticks) {
-+            int t = target * STATE;
-+            sweptBoxPoints(targetPoints, 0, state[t + BOX], state[t + BOX + 1], state[t + BOX + 2], state[t + BOX + 3], state[t + BOX + 4], state[t + BOX + 5],
++            int t = target * STATE, b = t + BOX;
++            double minX = state[b], minY = state[b + 1], minZ = state[b + 2], maxX = state[b + 3], maxY = state[b + 4], maxZ = state[b + 5];
++            sweptBoxPoints(targetPoints, 0, minX, minY, minZ, maxX, maxY, maxZ,
 +                    state[t + VEL] * ticks, state[t + VEL + 1] * ticks, state[t + VEL + 2] * ticks, FogOfWar.MOVE_PER_TICK * ticks);
++            // a corner left inside a low ceiling or the floor is seen from nowhere, and would hide a player in plain view
++            for (int p = 0; p < TARGET_POINTS * 3; p += 3) {
++                clip(targetPoints, p, (minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2);
++            }
 +            for (int v = 0; v < VIEWER_POINTS * 3; v += 3) {
 +                for (int p = 0; p < TARGET_POINTS * 3; p += 3) {
 +                    if (walk(viewerPoints[v], viewerPoints[v + 1], viewerPoints[v + 2],
@@ -558,15 +566,63 @@ index 00000000..00f044a6
 +            return false;
 +        }
 +
-+        /** Pulls viewerPoints[p..p+2] back to just before the first occluding block between the eye and it. */
-+        private void clipFromEye(double eyeX, double eyeY, double eyeZ, int p) {
-+            double hit = walk(eyeX, eyeY, eyeZ, viewerPoints[p], viewerPoints[p + 1], viewerPoints[p + 2], true);
++        /** Pulls points[p..p+2] back to just before the first occluding block between (fromX, fromY, fromZ) and it. */
++        private void clip(double[] points, int p, double fromX, double fromY, double fromZ) {
++            double hit = walk(fromX, fromY, fromZ, points[p], points[p + 1], points[p + 2], true);
 +            if (hit >= 1) return;
-+            double dx = viewerPoints[p] - eyeX, dy = viewerPoints[p + 1] - eyeY, dz = viewerPoints[p + 2] - eyeZ;
++            double dx = points[p] - fromX, dy = points[p + 1] - fromY, dz = points[p + 2] - fromZ;
 +            double t = Math.max(0, hit - 0.1 / Math.sqrt(dx * dx + dy * dy + dz * dz));
-+            viewerPoints[p] = eyeX + dx * t;
-+            viewerPoints[p + 1] = eyeY + dy * t;
-+            viewerPoints[p + 2] = eyeZ + dz * t;
++            points[p] = fromX + dx * t;
++            points[p + 1] = fromY + dy * t;
++            points[p + 2] = fromZ + dz * t;
++        }
++
++        /**
++         * Voxel walk: the fraction of the way where the first occluding block is entered, or 1 for none. The start block is
++         * never checked and the end block only with checkEnd: a player may be inside a block, and that alone must not
++         * hide it.
++         */
++        private double walk(double x0, double y0, double z0, double x1, double y1, double z1, boolean checkEnd) {
++            int x = floor(x0), y = floor(y0), z = floor(z0);
++            int steps = Math.abs(floor(x1) - x) + Math.abs(floor(y1) - y) + Math.abs(floor(z1) - z);
++            double dx = x1 - x0, dy = y1 - y0, dz = z1 - z0;
++            int stepX = dx > 0 ? 1 : -1, stepY = dy > 0 ? 1 : -1, stepZ = dz > 0 ? 1 : -1;
++            double deltaX = dx == 0 ? Double.MAX_VALUE : Math.abs(1 / dx);
++            double deltaY = dy == 0 ? Double.MAX_VALUE : Math.abs(1 / dy);
++            double deltaZ = dz == 0 ? Double.MAX_VALUE : Math.abs(1 / dz);
++            double maxX = dx == 0 ? Double.MAX_VALUE : (dx > 0 ? x + 1 - x0 : x0 - x) * deltaX;
++            double maxY = dy == 0 ? Double.MAX_VALUE : (dy > 0 ? y + 1 - y0 : y0 - y) * deltaY;
++            double maxZ = dz == 0 ? Double.MAX_VALUE : (dz > 0 ? z + 1 - z0 : z0 - z) * deltaZ;
++
++            int last = checkEnd ? steps : steps - 1; // the last step lands on the end block
++            for (int i = 0; i < last; i++) {
++                double entered;
++                if (maxX < maxY && maxX < maxZ) {
++                    x += stepX;
++                    entered = maxX;
++                    maxX += deltaX;
++                } else if (maxY < maxZ) {
++                    y += stepY;
++                    entered = maxY;
++                    maxY += deltaY;
++                } else {
++                    z += stepZ;
++                    entered = maxZ;
++                    maxZ += deltaZ;
++                }
++                if (occludes(x, y, z)) return entered;
++            }
++            return 1;
++        }
++
++        private boolean occludes(int x, int y, int z) {
++            if (y < 0 || y > 255) return false;
++            if (x >> 4 != chunkX || z >> 4 != chunkZ) {
++                chunkX = x >> 4;
++                chunkZ = z >> 4;
++                chunk = chunks.get(chunkKey(chunkX, chunkZ));
++            }
++            return chunk != null && chunk.getTypeAbs(x, y, z).isOccluding(); // not in the snapshot counts as open
 +        }
 +    }
 +
@@ -585,50 +641,6 @@ index 00000000..00f044a6
 +        out[i++] = (x0 + x1) / 2;
 +        out[i++] = (y0 + y1) / 2;
 +        out[i] = (z0 + z1) / 2;
-+    }
-+
-+    /**
-+     * Voxel walk: the fraction of the way where the first occluding block is entered, or 1 for none. The start block is
-+     * never checked and the end block only with checkEnd: a grown box corner may sit inside a wall, and that alone must
-+     * not hide anything.
-+     */
-+    private double walk(double x0, double y0, double z0, double x1, double y1, double z1, boolean checkEnd) {
-+        int x = floor(x0), y = floor(y0), z = floor(z0);
-+        int steps = Math.abs(floor(x1) - x) + Math.abs(floor(y1) - y) + Math.abs(floor(z1) - z);
-+        double dx = x1 - x0, dy = y1 - y0, dz = z1 - z0;
-+        int stepX = dx > 0 ? 1 : -1, stepY = dy > 0 ? 1 : -1, stepZ = dz > 0 ? 1 : -1;
-+        double deltaX = dx == 0 ? Double.MAX_VALUE : Math.abs(1 / dx);
-+        double deltaY = dy == 0 ? Double.MAX_VALUE : Math.abs(1 / dy);
-+        double deltaZ = dz == 0 ? Double.MAX_VALUE : Math.abs(1 / dz);
-+        double maxX = dx == 0 ? Double.MAX_VALUE : (dx > 0 ? x + 1 - x0 : x0 - x) * deltaX;
-+        double maxY = dy == 0 ? Double.MAX_VALUE : (dy > 0 ? y + 1 - y0 : y0 - y) * deltaY;
-+        double maxZ = dz == 0 ? Double.MAX_VALUE : (dz > 0 ? z + 1 - z0 : z0 - z) * deltaZ;
-+
-+        int last = checkEnd ? steps : steps - 1; // the last step lands on the end block
-+        for (int i = 0; i < last; i++) {
-+            double entered;
-+            if (maxX < maxY && maxX < maxZ) {
-+                x += stepX;
-+                entered = maxX;
-+                maxX += deltaX;
-+            } else if (maxY < maxZ) {
-+                y += stepY;
-+                entered = maxY;
-+                maxY += deltaY;
-+            } else {
-+                z += stepZ;
-+                entered = maxZ;
-+                maxZ += deltaZ;
-+            }
-+            if (occludes(x, y, z)) return entered;
-+        }
-+        return 1;
-+    }
-+
-+    private boolean occludes(int x, int y, int z) {
-+        if (y < 0 || y > 255) return false;
-+        Chunk chunk = chunks.get(chunkKey(x >> 4, z >> 4));
-+        return chunk != null && chunk.getTypeAbs(x, y, z).isOccluding(); // not in the snapshot counts as open
 +    }
 +
 +    private static int floor(double value) {
