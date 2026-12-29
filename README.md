@@ -48,7 +48,8 @@ fogOfWar:
   log-interval-seconds: 0 # statistics in the log, 0 = off
 ```
 
-Players in spectator mode or with the permission `cubingpaper.fogofwar.bypass` always see everyone.
+Players in spectator mode or with the permission `cubingpaper.fogofwar.bypass` see through this, but not through a
+distance set by a plugin (see below).
 
 ### Plugin API
 
@@ -59,6 +60,9 @@ player.setFogOfWar(true);  // this player gets fog of war
 player.setFogOfWar(false); // this player sees everyone
 player.setFogOfWar(null);  // back to fogOfWar.default
 player.hasFogOfWar();      // what applies now (always false while fogOfWar.enabled is false)
+
+viewer.setFogOfWarDistance(target, 5.0);  // viewer is not sent target while it is more than 5 blocks away
+viewer.setFogOfWarDistance(target, null); // no limit again
 ```
 
 - The setting is per viewer: it decides what that player is sent, not whether others see it. Give every player of a
@@ -66,3 +70,7 @@ player.hasFogOfWar();      // what applies now (always false while fogOfWar.enab
 - Changes apply at the next check (within `interval-ticks`); turning it off reveals hidden players right away.
 - Call from the main thread. Has no effect while `fogOfWar.enabled` is false.
 - For per mode use, set `fogOfWar.default: false` and enable it for the players of the modes that want it.
+- A distance hides `target` in plain sight too, e.g. a player who drank an invisibility potion. It is per pair, works for
+  viewers without fog of war (nobody else is hidden from them), and lasts through deaths and world changes until it is
+  removed or either player quits. `target` is sent before it can come within the distance: with ping and movement that
+  is some blocks earlier (about 3 at 0 ms and 5.5 at 200 ms, more the faster they close in).

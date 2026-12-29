@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HaeImAlan <me@haeimalan.com>
+Date: Tue, 29 Dec 2026 11:30:00 +0800
+Subject: [PATCH] Fog of war distance
+
+Adds Player#setFogOfWarDistance: a viewer is not sent a player farther away than a distance, walls or not. For players who should only be seen up close, such as after an invisibility potion.
+
+diff --git a/src/main/java/org/bukkit/entity/Player.java b/src/main/java/org/bukkit/entity/Player.java
+index 81d953c4..7f54b819 100644
+--- a/src/main/java/org/bukkit/entity/Player.java
++++ b/src/main/java/org/bukkit/entity/Player.java
+@@ -1410,4 +1410,18 @@ public interface Player extends HumanEntity, Conversable, CommandSender, Offline
+      */
+     void setFogOfWar(Boolean enabled);
+     // CubingPaper end
++
++    // CubingPaper start - Fog of war distance
++    /**
++     * Sets how close a player has to be to be sent to this player, walls or not. It is sent a little earlier, so it is
++     * there before it can come within the distance. Works without fog of war for this player and in spectator mode, but
++     * has no effect while fog of war is disabled in cubing.yml. Stays set through deaths and world changes until either
++     * player quits. Main thread only.
++     *
++     * @param target the player to hide; ignored if it is not online or this player itself
++     * @param blocks the distance beyond which target is not sent to this player, or null for no limit
++     * @throws IllegalArgumentException if target is null or blocks is negative
++     */
++    void setFogOfWarDistance(Player target, Double blocks);
++    // CubingPaper end
+ }
+-- 
+2.55.0.windows.5
+

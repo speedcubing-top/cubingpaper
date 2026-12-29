@@ -1,0 +1,479 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HaeImAlan <me@haeimalan.com>
+Date: Tue, 29 Dec 2026 11:30:00 +0800
+Subject: [PATCH] Fog of war distance
+
+Implements Player#setFogOfWarDistance. For every pair with a distance the main thread checks whether the two could come within it over the fog of war lookahead (ping, two check intervals, momentum), and hides the player otherwise. Independent of the line of sight check, so it also works for viewers without fog of war and in spectator mode.
+
+diff --git a/src/main/java/net/minecraft/server/PlayerList.java b/src/main/java/net/minecraft/server/PlayerList.java
+index 8143ed94..23bafd39 100644
+--- a/src/main/java/net/minecraft/server/PlayerList.java
++++ b/src/main/java/net/minecraft/server/PlayerList.java
+@@ -391,6 +391,7 @@ public abstract class PlayerList {
+         PacketPlayOutPlayerInfo packet = new PacketPlayOutPlayerInfo(PacketPlayOutPlayerInfo.EnumPlayerInfoAction.REMOVE_PLAYER, entityplayer);
+         for (int i = 0; i < players.size(); i++) {
+             EntityPlayer entityplayer2 = (EntityPlayer) this.players.get(i);
++            entityplayer2.fogOfWar.removeDistance(entityplayer.getId()); // CubingPaper - Fog of war distance
+ 
+             if (entityplayer2.getBukkitEntity().canSee(entityplayer.getBukkitEntity())) {
+                 entityplayer2.playerConnection.sendPacket(packet);
+diff --git a/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java b/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
+index 0064e6d5..f1625f6d 100644
+--- a/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
++++ b/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
+@@ -1650,4 +1650,14 @@ public class CraftPlayer extends CraftHumanEntity implements Player {
+         getHandle().fogOfWar.setOverride(enabled);
+     }
+     // CubingPaper end
++
++    // CubingPaper start - Fog of war distance
++    @Override
++    public void setFogOfWarDistance(Player target, Double blocks) {
++        Validate.notNull(target, "Target cannot be null");
++        Validate.isTrue(blocks == null || blocks >= 0, "Distance must not be negative");
++        if (target.equals(this)) return;
++        top.speedcubing.cubingpaper.fow.FogOfWar.setDistance(getHandle(), ((CraftPlayer) target).getHandle(), blocks);
++    }
++    // CubingPaper end
+ }
+diff --git a/src/main/java/top/speedcubing/cubingpaper/fow/FogOfWar.java b/src/main/java/top/speedcubing/cubingpaper/fow/FogOfWar.java
+index 89e3d676..3d34b186 100644
+--- a/src/main/java/top/speedcubing/cubingpaper/fow/FogOfWar.java
++++ b/src/main/java/top/speedcubing/cubingpaper/fow/FogOfWar.java
+@@ -1,7 +1,10 @@
+ package top.speedcubing.cubingpaper.fow;
+ 
++import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
++import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
+ import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
+ import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
++import it.unimi.dsi.fastutil.objects.ObjectIterator;
+ import net.minecraft.server.Chunk;
+ import net.minecraft.server.EntityHuman;
+ import net.minecraft.server.EntityPlayer;
+@@ -40,6 +43,10 @@ import java.util.logging.Logger;
+  * </ul>
+  * No field of view: anything around the viewer counts, so FOV settings and mods change nothing.
+  * <p>
++ * Distances (Player#setFogOfWarDistance) are a second, independent reason to hide a player: for the pairs that have
++ * one, whether or not the viewer has fog of war, the main thread checks at every check if the two could come within the
++ * distance over the same lookahead. No rays, so the result applies at once.
++ * <p>
+  * Threads: every check the main thread snapshots the players, the pairs to check and the loaded chunks around them,
+  * and applies the previous check's result (hysteresis, spawn and destroy). The rays run on fogOfWar.threads workers,
+  * see FogOfWarJob. A check still running at the next one is skipped, not queued.
+@@ -81,6 +88,7 @@ public final class FogOfWar {
+             running.remove(world);
+             for (EntityHuman human : players) {
+                 revealAll((EntityPlayer) human, tracker);
++                revealDistances((EntityPlayer) human, tracker);
+             }
+             return;
+         }
+@@ -88,6 +96,12 @@ public final class FogOfWar {
+         if (MinecraftServer.currentTick % interval != 0) return;
+ 
+         long mainStart = System.nanoTime();
++        for (EntityHuman human : players) {
++            ((EntityPlayer) human).fogOfWar.sampleVelocity(human.locX, human.locY, human.locZ, MinecraftServer.currentTick);
++        }
++        for (EntityHuman human : players) {
++            checkDistances((EntityPlayer) human, tracker, interval);
++        }
+         FogOfWarJob previous = running.get(world);
+         if (previous != null) {
+             if (!previous.isDone()) {
+@@ -117,7 +131,6 @@ public final class FogOfWar {
+         for (int i = 0; i < count; i++) {
+             EntityPlayer player = (EntityPlayer) humans.get(i);
+             players[i] = player;
+-            player.fogOfWar.sampleVelocity(player, MinecraftServer.currentTick);
+             FogOfWarJob.writeState(state, i, player, player.fogOfWar);
+         }
+ 
+@@ -135,7 +148,7 @@ public final class FogOfWar {
+                 revealAll(viewer, tracker);
+                 continue;
+             }
+-            lookahead[v] = Math.min(MAX_LOOKAHEAD_TICKS, (viewer.ping + 49) / 50 + 2 * interval + 1);
++            lookahead[v] = lookaheadTicks(viewer.ping, interval);
+             int pairsBefore = pairCount;
+             for (int t = 0; t < count; t++) {
+                 if (t == v) continue;
+@@ -150,6 +163,10 @@ public final class FogOfWar {
+                 CubingPaperConfig.fogOfWarCameraDistance);
+     }
+ 
++    static int lookaheadTicks(int ping, int interval) {
++        return Math.min(MAX_LOOKAHEAD_TICKS, (ping + 49) / 50 + 2 * interval + 1);
++    }
++
+     private static void addChunksAround(WorldServer world, Long2ObjectOpenHashMap<Chunk> chunks, EntityPlayer viewer) {
+         int centerX = (int) Math.floor(viewer.locX) >> 4, centerZ = (int) Math.floor(viewer.locZ) >> 4;
+         for (int x = centerX - CHUNK_RADIUS; x <= centerX + CHUNK_RADIUS; x++) {
+@@ -197,6 +214,49 @@ public final class FogOfWar {
+         }
+     }
+ 
++    /** Main thread: sets how close a player has to be to be sent to the viewer, or null for any distance. */
++    public static void setDistance(EntityPlayer viewer, EntityPlayer target, Double blocks) {
++        EntityTrackerEntry entry = viewer.world == target.world ? target.u().getTracker().trackedEntities.get(target.getId()) : null;
++        if (blocks == null) {
++            if (viewer.fogOfWar.removeDistance(target.getId()) && entry != null) entry.updatePlayer(viewer);
++            return;
++        }
++        // a player that quit would never be cleaned up again
++        if (MinecraftServer.getServer().getPlayerList().a(target.getUniqueID()) != target) return;
++        boolean tracked = entry != null && entry.trackedPlayers.contains(viewer);
++        viewer.fogOfWar.setDistance(target.getId(), blocks, CubingPaperConfig.fogOfWar && !tracked);
++    }
++
++    private static void checkDistances(EntityPlayer viewer, EntityTracker tracker, int interval) {
++        Int2ObjectOpenHashMap<FogOfWarView.Distance> distances = viewer.fogOfWar.distances();
++        if (distances == null) return;
++        int lookahead = lookaheadTicks(viewer.ping, interval);
++        ObjectIterator<Int2ObjectMap.Entry<FogOfWarView.Distance>> iterator = distances.int2ObjectEntrySet().fastIterator();
++        while (iterator.hasNext()) {
++            Int2ObjectMap.Entry<FogOfWarView.Distance> pair = iterator.next();
++            EntityTrackerEntry entry = tracker.trackedEntities.get(pair.getIntKey());
++            if (entry == null) {
++                pair.getValue().hidden = true; // in another world: not sent on arrival until a check finds it in reach
++            } else if (viewer.fogOfWar.updateDistance(pair.getValue(), ((EntityPlayer) entry.tracker).fogOfWar, lookahead,
++                    entry.trackedPlayers.contains(viewer))) {
++                entry.updatePlayer(viewer);
++            }
++        }
++    }
++
++    private static void revealDistances(EntityPlayer viewer, EntityTracker tracker) {
++        Int2ObjectOpenHashMap<FogOfWarView.Distance> distances = viewer.fogOfWar.distances();
++        if (distances == null) return;
++        ObjectIterator<Int2ObjectMap.Entry<FogOfWarView.Distance>> iterator = distances.int2ObjectEntrySet().fastIterator();
++        while (iterator.hasNext()) {
++            Int2ObjectMap.Entry<FogOfWarView.Distance> pair = iterator.next();
++            if (!pair.getValue().hidden) continue;
++            pair.getValue().hidden = false;
++            EntityTrackerEntry entry = tracker.trackedEntities.get(pair.getIntKey());
++            if (entry != null) entry.updatePlayer(viewer);
++        }
++    }
++
+     private static ExecutorService workers() {
+         int threads = CubingPaperConfig.fogOfWarThreads;
+         if (workers == null || workerThreads != threads) {
+diff --git a/src/main/java/top/speedcubing/cubingpaper/fow/FogOfWarView.java b/src/main/java/top/speedcubing/cubingpaper/fow/FogOfWarView.java
+index 446dceba..b5168208 100644
+--- a/src/main/java/top/speedcubing/cubingpaper/fow/FogOfWarView.java
++++ b/src/main/java/top/speedcubing/cubingpaper/fow/FogOfWarView.java
+@@ -1,19 +1,24 @@
+ package top.speedcubing.cubingpaper.fow;
+ 
+ import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
++import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
+ import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
+-import net.minecraft.server.Entity;
+ import top.speedcubing.cubingpaper.CubingPaperConfig;
+ 
+ /** Per viewer fog of war state. Main thread only. */
+ public final class FogOfWarView {
+ 
+-    // ids of players this viewer is not sent
++    private static final double MAX_SPEED = 5; // blocks per tick: anything faster was a teleport, not momentum
++
++    // ids of players this viewer is not sent because it could not see them
+     private final IntOpenHashSet hidden = new IntOpenHashSet();
+     // consecutive checks a not yet hidden player was out of sight: hiding waits a few checks so a player
+     // dancing on a wall edge is not destroyed and respawned every check
+     private final Int2IntOpenHashMap unseenChecks = new Int2IntOpenHashMap();
+ 
++    // players this viewer is only sent within a distance, see Player#setFogOfWarDistance. Null while there are none
++    private Int2ObjectOpenHashMap<Distance> distances;
++
+     // this player's own movement per tick, from its position at the last two samples
+     double velX, velY, velZ;
+     private double lastX, lastY, lastZ;
+@@ -21,8 +26,17 @@ public final class FogOfWarView {
+     // plugin override of fogOfWar.default for this viewer, null when not overridden
+     private Boolean override;
+ 
++    static final class Distance {
++        double blocks;
++        boolean hidden;
++        int farChecks; // consecutive checks out of reach while not yet hidden, like unseenChecks
++    }
++
+     public boolean isHidden(int entityId) {
+-        return hidden.contains(entityId);
++        if (hidden.contains(entityId)) return true;
++        if (distances == null) return false;
++        Distance distance = distances.get(entityId);
++        return distance != null && distance.hidden;
+     }
+ 
+     /** Whether fog of war applies to this viewer: its plugin override, else fogOfWar.default. */
+@@ -34,16 +48,16 @@ public final class FogOfWarView {
+         override = enabled;
+     }
+ 
+-    void sampleVelocity(Entity entity, int tick) {
++    void sampleVelocity(double x, double y, double z, int tick) {
+         if (lastTick >= 0 && tick > lastTick) {
+             int ticks = tick - lastTick; // more than the interval when checks were skipped
+-            velX = (entity.locX - lastX) / ticks;
+-            velY = (entity.locY - lastY) / ticks;
+-            velZ = (entity.locZ - lastZ) / ticks;
++            velX = (x - lastX) / ticks;
++            velY = (y - lastY) / ticks;
++            velZ = (z - lastZ) / ticks;
+         }
+-        lastX = entity.locX;
+-        lastY = entity.locY;
+-        lastZ = entity.locZ;
++        lastX = x;
++        lastY = y;
++        lastZ = z;
+         lastTick = tick;
+     }
+ 
+@@ -60,13 +74,77 @@ public final class FogOfWarView {
+         return hidden.add(entityId);
+     }
+ 
+-    /** The player left the world: drop its state. */
++    /**
++     * The player left the world: drop its state. A distance stays set, and hides the player until a check finds it in
++     * reach, so it is not sent from where it comes back.
++     */
+     public void forget(int entityId) {
+         hidden.remove(entityId);
+         unseenChecks.remove(entityId);
++        if (distances == null || !CubingPaperConfig.fogOfWar) return;
++        Distance distance = distances.get(entityId);
++        if (distance != null) distance.hidden = true;
++    }
++
++    Int2ObjectOpenHashMap<Distance> distances() {
++        return distances;
++    }
++
++    /** @param hide whether to hide a player that had no distance yet right away, before the first check */
++    void setDistance(int entityId, double blocks, boolean hide) {
++        if (distances == null) distances = new Int2ObjectOpenHashMap<Distance>();
++        Distance distance = distances.get(entityId);
++        if (distance == null) {
++            distances.put(entityId, distance = new Distance());
++            distance.hidden = hide;
++        }
++        distance.blocks = blocks;
++    }
++
++    /** @return whether the distance hid the player */
++    public boolean removeDistance(int entityId) {
++        if (distances == null) return false;
++        Distance distance = distances.remove(entityId);
++        if (distances.isEmpty()) distances = null;
++        return distance != null && distance.hidden;
++    }
++
++    /**
++     * Applies the distance of a player, after both players' samples of this check.
++     *
++     * @param tracked whether the viewer is sent the player now. Hiding only waits for hide-after-checks then
++     * @return whether the hidden state of the distance changed
++     */
++    boolean updateDistance(Distance distance, FogOfWarView target, int lookahead, boolean tracked) {
++        if (canComeWithin(target, distance.blocks, lookahead)) {
++            distance.farChecks = 0;
++            boolean wasHidden = distance.hidden;
++            distance.hidden = false;
++            return wasHidden;
++        }
++        if (distance.hidden) return false;
++        if (tracked && ++distance.farChecks < CubingPaperConfig.fogOfWarHideAfterChecks) return false;
++        distance.farChecks = 0;
++        return distance.hidden = true;
++    }
++
++    /** Whether the two players could be within this many blocks of each other before the lookahead is over. */
++    private boolean canComeWithin(FogOfWarView target, double blocks, int lookahead) {
++        double dx = target.lastX - lastX, dy = target.lastY - lastY, dz = target.lastZ - lastZ;
++        double distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
++        if (distance <= blocks) return true;
++        double closing = speedAlong(dx / distance, dy / distance, dz / distance)
++                + target.speedAlong(-dx / distance, -dy / distance, -dz / distance);
++        return distance - closing * lookahead <= blocks;
++    }
++
++    /** Blocks per tick this player may move in a direction: its momentum, but at least walking speed for a turn. */
++    private double speedAlong(double x, double y, double z) {
++        if (velX * velX + velY * velY + velZ * velZ > MAX_SPEED * MAX_SPEED) return FogOfWar.MOVE_PER_TICK;
++        return Math.max(FogOfWar.MOVE_PER_TICK, velX * x + velY * y + velZ * z);
+     }
+ 
+-    /** Clears every hidden player, returning their ids. */
++    /** Clears every player hidden because the viewer could not see it, returning their ids. */
+     int[] revealAll() {
+         int[] ids = hidden.toIntArray();
+         hidden.clear();
+diff --git a/src/test/java/top/speedcubing/cubingpaper/fow/FogOfWarDistanceTest.java b/src/test/java/top/speedcubing/cubingpaper/fow/FogOfWarDistanceTest.java
+new file mode 100644
+index 00000000..a7226b03
+--- /dev/null
++++ b/src/test/java/top/speedcubing/cubingpaper/fow/FogOfWarDistanceTest.java
+@@ -0,0 +1,153 @@
++package top.speedcubing.cubingpaper.fow;
++
++import org.junit.After;
++import org.junit.Before;
++import org.junit.Test;
++import top.speedcubing.cubingpaper.CubingPaperConfig;
++
++import static org.junit.Assert.assertFalse;
++import static org.junit.Assert.assertNull;
++import static org.junit.Assert.assertTrue;
++
++public class FogOfWarDistanceTest {
++
++    private static final int TARGET = 7, OTHER = 8;
++    private static final double BLOCKS = 5;
++    private static final int INTERVAL = 2;
++    private static final double SPRINT = 0.2806, SPRINT_JUMP = 0.355;
++
++    private final FogOfWarView viewer = new FogOfWarView(), target = new FogOfWarView();
++    private int tick;
++
++    private boolean enabledBefore;
++    private int hideAfterChecksBefore;
++
++    @Before
++    public void configure() {
++        enabledBefore = CubingPaperConfig.fogOfWar;
++        hideAfterChecksBefore = CubingPaperConfig.fogOfWarHideAfterChecks;
++        CubingPaperConfig.fogOfWar = true;
++        CubingPaperConfig.fogOfWarHideAfterChecks = 3;
++    }
++
++    @After
++    public void restoreConfig() {
++        CubingPaperConfig.fogOfWar = enabledBefore;
++        CubingPaperConfig.fogOfWarHideAfterChecks = hideAfterChecksBefore;
++    }
++
++    /** One check, with the players this far apart on the x axis. */
++    private void check(double viewerX, double targetX, int ping) {
++        boolean tracked = !viewer.isHidden(TARGET);
++        viewer.sampleVelocity(viewerX, 64, 0, tick);
++        target.sampleVelocity(targetX, 64, 0, tick);
++        tick += INTERVAL;
++        if (viewer.distances() == null) return;
++        viewer.updateDistance(viewer.distances().get(TARGET), target, FogOfWar.lookaheadTicks(ping, INTERVAL), tracked);
++    }
++
++    @Test
++    public void hidesBeyondTheDistanceAfterAFewChecks() {
++        viewer.setDistance(TARGET, BLOCKS, false);
++        check(0, 30, 0);
++        check(0, 30, 0);
++        assertFalse(viewer.isHidden(TARGET));
++        check(0, 30, 0);
++        assertTrue(viewer.isHidden(TARGET));
++    }
++
++    @Test
++    public void staysShownWithinTheDistance() {
++        viewer.setDistance(TARGET, BLOCKS, false);
++        for (int i = 0; i < 10; i++) {
++            check(0, 4.9, 0);
++            assertFalse(viewer.isHidden(TARGET));
++        }
++    }
++
++    @Test
++    public void showsBeforeSprintingPlayersMeet() {
++        for (double speed : new double[]{SPRINT, SPRINT_JUMP}) {
++            for (int ping : new int[]{0, 200}) {
++                // every offset between the checks and the moment the distance is reached
++                for (double start = 40; start < 42; start += 0.05) {
++                    assertShownInTime(start, speed, ping);
++                }
++            }
++        }
++    }
++
++    private void assertShownInTime(double start, double speed, int ping) {
++        FogOfWarView viewer = new FogOfWarView(), target = new FogOfWarView();
++        viewer.setDistance(TARGET, BLOCKS, true);
++        int lookahead = FogOfWar.lookaheadTicks(ping, INTERVAL);
++        for (int now = 0; ; now += INTERVAL) {
++            viewer.sampleVelocity(speed * now, 64, 0, now);
++            target.sampleVelocity(start - speed * now, 64, 0, now);
++            viewer.updateDistance(viewer.distances().get(TARGET), target, lookahead, false);
++            if (viewer.isHidden(TARGET)) continue;
++            // the spawn arrives half a ping later, on a client that is half a ping ahead of the server
++            double distanceOnArrival = start - 2 * speed * (now + ping / 50);
++            String when = "speed " + speed + ", ping " + ping + ", start " + start + ": " + distanceOnArrival;
++            assertTrue("shown too late at " + when, distanceOnArrival > BLOCKS);
++            assertTrue("shown far too early at " + when, start - 2 * speed * now < 13);
++            return;
++        }
++    }
++
++    @Test
++    public void showsAPlayerTeleportedNextToTheViewerAtTheNextCheck() {
++        viewer.setDistance(TARGET, BLOCKS, true);
++        check(0, 60, 0);
++        assertTrue(viewer.isHidden(TARGET));
++        check(0, 1, 0);
++        assertFalse(viewer.isHidden(TARGET));
++    }
++
++    @Test
++    public void teleportStillOutOfReachDoesNotShowThePlayer() {
++        viewer.setDistance(TARGET, BLOCKS, true);
++        check(0, 90, 0);
++        check(0, 40, 0); // 25 blocks per tick towards the viewer, but not momentum
++        assertTrue(viewer.isHidden(TARGET));
++    }
++
++    @Test
++    public void onlyAffectsThePair() {
++        viewer.setDistance(TARGET, BLOCKS, true);
++        FogOfWarView withoutPair = new FogOfWarView();
++        for (int i = 0; i < 5; i++) check(0, 60, 0);
++        assertTrue(viewer.isHidden(TARGET));
++        assertFalse(viewer.isHidden(OTHER));
++        assertFalse(target.isHidden(TARGET));
++        assertNull(withoutPair.distances());
++        assertFalse(withoutPair.isHidden(TARGET));
++    }
++
++    @Test
++    public void respawnKeepsTheDistanceAndQuitRemovesIt() {
++        viewer.setDistance(TARGET, BLOCKS, false);
++        check(0, 1, 0);
++        viewer.forget(TARGET); // left the world
++        assertTrue(viewer.isHidden(TARGET));
++        check(0, 1, 0);
++        assertFalse(viewer.isHidden(TARGET));
++
++        viewer.forget(TARGET);
++        assertTrue(viewer.removeDistance(TARGET));
++        assertFalse(viewer.isHidden(TARGET));
++        assertNull(viewer.distances());
++    }
++
++    @Test
++    public void doesNotRevealAPlayerHiddenBehindAWall() {
++        for (int i = 0; i < 3; i++) viewer.update(TARGET, false);
++        viewer.setDistance(TARGET, BLOCKS, true);
++        check(0, 1, 0);
++        assertTrue(viewer.isHidden(TARGET));
++        viewer.removeDistance(TARGET);
++        assertTrue(viewer.isHidden(TARGET));
++        viewer.update(TARGET, true);
++        assertFalse(viewer.isHidden(TARGET));
++    }
++}
+-- 
+2.55.0.windows.5
+
