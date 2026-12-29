@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HaeImAlan <me@haeimalan.com>
+Date: Tue, 29 Dec 2026 15:15:47 +0800
+Subject: [PATCH] Do not tell clients about hidden players
+
+The packets for the player list carried the UUID of players whom the receiver may not see: the ping update listed everyone,
+and hidePlayer, setGameMode and setPlayerListName sent changes for a player who was still joining.
+
+diff --git a/src/main/java/net/minecraft/server/EntityPlayer.java b/src/main/java/net/minecraft/server/EntityPlayer.java
+index 34e802f1..0af890b9 100644
+--- a/src/main/java/net/minecraft/server/EntityPlayer.java
++++ b/src/main/java/net/minecraft/server/EntityPlayer.java
+@@ -53,6 +53,9 @@ public class EntityPlayer extends EntityHuman implements ICrafting {
+     public boolean viewingCredits;
+     public final List<EntityPotion> compensatedPotions = new java.util.ArrayList<EntityPotion>(); // CubingPaper - Lag compensated potions
+     public final top.speedcubing.cubingpaper.fow.FogOfWarView fogOfWar = new top.speedcubing.cubingpaper.fow.FogOfWarView(); // CubingPaper - Fog of war
++    // CubingPaper - nobody has this player in the player list until the join event is over. Sending changes to it before that
++    // is useless and tells the UUID of a player whom the event hides.
++    public boolean loggingIn;
+ 
+     // CraftBukkit start
+     public String displayName;
+diff --git a/src/main/java/net/minecraft/server/PlayerList.java b/src/main/java/net/minecraft/server/PlayerList.java
+index 23bafd39..34d1e211 100644
+--- a/src/main/java/net/minecraft/server/PlayerList.java
++++ b/src/main/java/net/minecraft/server/PlayerList.java
+@@ -85,6 +85,7 @@ public abstract class PlayerList {
+     }
+ 
+     public void a(NetworkManager networkmanager, EntityPlayer entityplayer) {
++        entityplayer.loggingIn = true; // CubingPaper
+         GameProfile gameprofile = entityplayer.getProfile();
+         UserCache usercache = this.server.getUserCache();
+         GameProfile gameprofile1 = usercache.a(gameprofile.getId());
+@@ -324,6 +325,7 @@ public abstract class PlayerList {
+         ChunkIOExecutor.adjustPoolSize(getPlayerCount());
+         // CraftBukkit end
+ 
++        entityplayer.loggingIn = false; // CubingPaper
+         // CraftBukkit start - sendAll above replaced with this loop
+         PacketPlayOutPlayerInfo packet = new PacketPlayOutPlayerInfo(PacketPlayOutPlayerInfo.EnumPlayerInfoAction.ADD_PLAYER, entityplayer);
+ 
+@@ -890,7 +892,13 @@ public abstract class PlayerList {
+ 
+     public void tick() {
+         if (++this.u > 600) {
+-            this.sendAll(new PacketPlayOutPlayerInfo(PacketPlayOutPlayerInfo.EnumPlayerInfoAction.UPDATE_LATENCY, this.players));
++            // CubingPaper start - the packet has the UUID of everyone in it, so leave out players hidden from the receiver
++            for (int i = 0; i < this.players.size(); ++i) {
++                EntityPlayer receiver = this.players.get(i);
++                receiver.playerConnection.sendPacket(new PacketPlayOutPlayerInfo(PacketPlayOutPlayerInfo.EnumPlayerInfoAction.UPDATE_LATENCY,
++                        com.google.common.collect.Iterables.filter(this.players, player -> receiver.getBukkitEntity().canSee(player.getBukkitEntity()))));
++            }
++            // CubingPaper end
+             this.u = 0;
+         }
+ 
+@@ -905,6 +913,7 @@ public abstract class PlayerList {
+ 
+     // CraftBukkit start - add a world/entity limited version
+     public void sendAll(Packet packet, EntityHuman entityhuman) {
++        if (entityhuman instanceof EntityPlayer && ((EntityPlayer) entityhuman).loggingIn) return; // CubingPaper
+         for (int i = 0; i < this.players.size(); ++i) {
+             EntityPlayer entityplayer =  this.players.get(i);
+             if (entityhuman != null && entityhuman instanceof EntityPlayer && !entityplayer.getBukkitEntity().canSee(((EntityPlayer) entityhuman).getBukkitEntity())) {
+diff --git a/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java b/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
+index f1625f6d..11eb5e28 100644
+--- a/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
++++ b/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
+@@ -279,6 +279,7 @@ public class CraftPlayer extends CraftHumanEntity implements Player {
+             name = getName();
+         }
+         getHandle().listName = name.equals(getName()) ? null : CraftChatMessage.fromString(name)[0];
++        if (getHandle().loggingIn) return; // CubingPaper
+         for (EntityPlayer player : (List<EntityPlayer>)server.getHandle().players) {
+             if (player.getBukkitEntity().canSee(this)) {
+                 player.playerConnection.sendPacket(new PacketPlayOutPlayerInfo(PacketPlayOutPlayerInfo.EnumPlayerInfoAction.UPDATE_DISPLAY_NAME, getHandle()));
+@@ -981,6 +982,7 @@ public class CraftPlayer extends CraftHumanEntity implements Player {
+             entry.clear(getHandle());
+         }
+ 
++        if (getHandle().loggingIn || other.loggingIn) return; // CubingPaper
+         //remove the hidden player from this player user list
+         getHandle().playerConnection.sendPacket(new PacketPlayOutPlayerInfo(PacketPlayOutPlayerInfo.EnumPlayerInfoAction.REMOVE_PLAYER, other));
+     }
+-- 
+2.55.0.windows.5
+
