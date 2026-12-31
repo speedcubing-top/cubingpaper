@@ -1,0 +1,42 @@
+From 1dd71215615036b08f602d7f73a81cfdcb8d356f Mon Sep 17 00:00:00 2001
+Date: Thu, 31 Dec 2026 19:44:05 +0800
+Subject: [PATCH] Knockback look blend and range reduction
+
+
+diff --git a/src/main/java/dev/cobblesword/nachospigot/knockback/KnockbackProfile.java b/src/main/java/dev/cobblesword/nachospigot/knockback/KnockbackProfile.java
+index 25b70b38..b4774256 100644
+--- a/src/main/java/dev/cobblesword/nachospigot/knockback/KnockbackProfile.java
++++ b/src/main/java/dev/cobblesword/nachospigot/knockback/KnockbackProfile.java
+@@ -122,6 +122,29 @@ public interface KnockbackProfile {
+ 
+ 	void setClientSprint(boolean clientSprint);
+ 
++	/**
++	 * Weight, from 0 to 1, of the attacker's look in the direction of a player melee hit's
++	 * {@code horizontal}: 0 pushes straight away from the attacker, 1 where the attacker looks.
++	 * The two unit vectors are averaged and not renormalised, so the push shortens as they
++	 * diverge.
++	 */
++	double getLookBlend();
++
++	void setLookBlend(double lookBlend);
++
++	/** Horizontal distance between the players, in blocks, beyond which range reduction applies. */
++	double getRangeStart();
++
++	void setRangeStart(double rangeStart);
++
++	/**
++	 * How much of each (wtap-)extra-horizontal level is lost per block the players are apart
++	 * beyond {@code range-start}, down to nothing. 0 disables it. The base push is unaffected.
++	 */
++	double getRangeReduction();
++
++	void setRangeReduction(double rangeReduction);
++
+ 	String[] getKnockbackValues();
+ 
+ 	String[] getProjectilesValues();
+-- 
+2.56.1.windows.1
+
