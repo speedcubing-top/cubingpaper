@@ -1,0 +1,171 @@
+From 6a39b370457e8f98069f09b97e4f25cb92819cb6 Mon Sep 17 00:00:00 2001
+From: HaeImAlan <me@haeimalan.com>
+Date: Thu, 31 Dec 2026 19:44:05 +0800
+Subject: [PATCH] Knockback look blend and range reduction
+
+
+diff --git a/src/main/java/net/minecraft/server/EntityHuman.java b/src/main/java/net/minecraft/server/EntityHuman.java
+index 412de0b3..b7be1514 100644
+--- a/src/main/java/net/minecraft/server/EntityHuman.java
++++ b/src/main/java/net/minecraft/server/EntityHuman.java
+@@ -1020,6 +1020,15 @@ public abstract class EntityHuman extends EntityLiving {
+                             // kb: the victim's profile, read above
+                             double extraHorizontal = sprintHit ? kb.getWTapExtraHorizontal() : kb.getExtraHorizontal();
+                             double extraVertical = sprintHit ? kb.getWTapExtraVertical() : kb.getExtraVertical();
++                            // CubingPaper start - Range reduction: the extra push weakens with distance
++                            if (kb.getRangeReduction() != 0.0D) {
++                                double apartX = entity.locX - this.locX, apartZ = entity.locZ - this.locZ;
++                                double beyond = MathHelper.sqrt(apartX * apartX + apartZ * apartZ) - kb.getRangeStart();
++                                if (beyond > 0.0D) {
++                                    extraHorizontal = Math.max(0.0D, extraHorizontal - kb.getRangeReduction() * beyond);
++                                }
++                            }
++                            // CubingPaper end
+                             entity.g(
+                                 (double) (-MathHelper.sin(this.yaw * 3.1415927F / 180.0F) * (float) i) * extraHorizontal,
+                                 extraVertical,
+diff --git a/src/main/java/net/minecraft/server/EntityLiving.java b/src/main/java/net/minecraft/server/EntityLiving.java
+index c6de667a..042e7c86 100644
+--- a/src/main/java/net/minecraft/server/EntityLiving.java
++++ b/src/main/java/net/minecraft/server/EntityLiving.java
+@@ -913,11 +913,25 @@ public abstract class EntityLiving extends Entity {
+             KnockbackProfile kb = this.getEffectiveKnockbackProfile();
+             double magnitude = MathHelper.sqrt(d0 * d0 + d1 * d1);
+ 
++            boolean melee = damagesource instanceof EntityDamageSource && !(damagesource instanceof EntityDamageSourceIndirect)
++                    && "player".equals(damagesource.translationIndex) && damagesource.getEntity() instanceof EntityHuman;
++
++            // CubingPaper start - Look blend: a melee hit's base push averages "away from the attacker" with their look.
++            // The two unit vectors are not renormalised, so the push shortens as they diverge.
++            double lookBlend = kb.getLookBlend();
++            if (melee && lookBlend != 0.0D) {
++                float look = damagesource.getEntity().yaw * 3.1415927F / 180.0F;
++                // d0/d1 point at the attacker and the push goes against them
++                d0 = (1.0D - lookBlend) * d0 / magnitude + lookBlend * MathHelper.sin(look);
++                d1 = (1.0D - lookBlend) * d1 / magnitude - lookBlend * MathHelper.cos(look);
++                magnitude = 1.0D;
++            }
++            // CubingPaper end
++
+             // CubingPaper start - Absolute knockback: a player melee hit sets the velocity instead of adding to it, so the
+             // victim's own motion, friction, the add values and the vertical limits play no part. The (wtap-)extra values
+             // are still added by EntityHuman#attack afterwards. Projectiles and thorns keep the formula below.
+-            if (kb.isAbsolute() && damagesource instanceof EntityDamageSource && !(damagesource instanceof EntityDamageSourceIndirect)
+-                    && "player".equals(damagesource.translationIndex) && damagesource.getEntity() instanceof EntityHuman) {
++            if (kb.isAbsolute() && melee) {
+                 this.motX = -d0 / magnitude * kb.getHorizontal();
+                 this.motY = kb.getVertical();
+                 this.motZ = -d1 / magnitude * kb.getHorizontal();
+diff --git a/src/main/java/top/speedcubing/cubingpaper/knockback/CraftKnockbackProfile.java b/src/main/java/top/speedcubing/cubingpaper/knockback/CraftKnockbackProfile.java
+index 4711d9e2..da9df9b1 100644
+--- a/src/main/java/top/speedcubing/cubingpaper/knockback/CraftKnockbackProfile.java
++++ b/src/main/java/top/speedcubing/cubingpaper/knockback/CraftKnockbackProfile.java
+@@ -41,6 +41,9 @@ public class CraftKnockbackProfile implements KnockbackProfile {
+ 
+     private boolean absolute = false;
+     private boolean clientSprint = false;
++    private double lookBlend = 0.0D;
++    private double rangeStart = 3.0D;
++    private double rangeReduction = 0.0D;
+ 
+     public CraftKnockbackProfile(String name) {
+         this.name = name;
+@@ -77,6 +80,9 @@ public class CraftKnockbackProfile implements KnockbackProfile {
+         KnockbackConfig.set(path + ".add-vertical", this.addVertical);
+         KnockbackConfig.set(path + ".absolute", this.absolute);
+         KnockbackConfig.set(path + ".client-sprint", this.clientSprint);
++        KnockbackConfig.set(path + ".look-blend", this.lookBlend);
++        KnockbackConfig.set(path + ".range-start", this.rangeStart);
++        KnockbackConfig.set(path + ".range-reduction", this.rangeReduction);
+ 
+         if (projectiles) {
+             KnockbackConfig.set(path + ".projectiles.rod.horizontal", this.rodHorizontal);
+@@ -352,6 +358,36 @@ public class CraftKnockbackProfile implements KnockbackProfile {
+         this.clientSprint = clientSprint;
+     }
+ 
++    @Override
++    public double getLookBlend() {
++        return lookBlend;
++    }
++
++    @Override
++    public void setLookBlend(double lookBlend) {
++        this.lookBlend = lookBlend;
++    }
++
++    @Override
++    public double getRangeStart() {
++        return rangeStart;
++    }
++
++    @Override
++    public void setRangeStart(double rangeStart) {
++        this.rangeStart = rangeStart;
++    }
++
++    @Override
++    public double getRangeReduction() {
++        return rangeReduction;
++    }
++
++    @Override
++    public void setRangeReduction(double rangeReduction) {
++        this.rangeReduction = rangeReduction;
++    }
++
+     @Override
+     public String[] getKnockbackValues() {
+         return new String[] {
+@@ -369,7 +405,10 @@ public class CraftKnockbackProfile implements KnockbackProfile {
+                 "Add-Horizontal\u00a77: " + this.addHorizontal,
+                 "Add-Vertical\u00a77: " + this.addVertical,
+                 "Absolute\u00a77: " + this.absolute,
+-                "Client-Sprint\u00a77: " + this.clientSprint };
++                "Client-Sprint\u00a77: " + this.clientSprint,
++                "Look-Blend\u00a77: " + this.lookBlend,
++                "Range-Start\u00a77: " + this.rangeStart,
++                "Range-Reduction\u00a77: " + this.rangeReduction };
+     }
+ 
+     @Override
+diff --git a/src/main/java/top/speedcubing/cubingpaper/knockback/KnockbackCommand.java b/src/main/java/top/speedcubing/cubingpaper/knockback/KnockbackCommand.java
+index 2b35bddf..526d9588 100644
+--- a/src/main/java/top/speedcubing/cubingpaper/knockback/KnockbackCommand.java
++++ b/src/main/java/top/speedcubing/cubingpaper/knockback/KnockbackCommand.java
+@@ -25,7 +25,7 @@ public class KnockbackCommand extends Command {
+     private static final List<String> KNOCKBACK_VALUES = ImmutableList.of("horizontal", "vertical", "vertical-max",
+             "vertical-min", "extra-horizontal", "extra-vertical", "friction-horizontal", "friction-vertical",
+             "stop-sprint", "wtap-extra-horizontal", "wtap-extra-vertical", "add-horizontal", "add-vertical",
+-            "absolute", "client-sprint");
++            "absolute", "client-sprint", "look-blend", "range-start", "range-reduction");
+     private static final List<String> PROJECTILE_VALUES = ImmutableList.of("rod-horizontal", "rod-vertical",
+             "arrow-horizontal", "arrow-vertical", "pearl-horizontal", "pearl-vertical", "snowball-horizontal",
+             "snowball-vertical", "egg-horizontal", "egg-vertical");
+@@ -181,6 +181,9 @@ public class KnockbackCommand extends Command {
+             case "wtap-extra-vertical": profile.setWTapExtraVertical(value); break;
+             case "add-horizontal": profile.setAddHorizontal(value); break;
+             case "add-vertical": profile.setAddVertical(value); break;
++            case "look-blend": profile.setLookBlend(value); break;
++            case "range-start": profile.setRangeStart(value); break;
++            case "range-reduction": profile.setRangeReduction(value); break;
+             case "rod-horizontal": profile.setRodHorizontal(value); break;
+             case "rod-vertical": profile.setRodVertical(value); break;
+             case "arrow-horizontal": profile.setArrowHorizontal(value); break;
+diff --git a/src/main/java/top/speedcubing/cubingpaper/knockback/KnockbackConfig.java b/src/main/java/top/speedcubing/cubingpaper/knockback/KnockbackConfig.java
+index a0dd7f7a..3bb41cbe 100644
+--- a/src/main/java/top/speedcubing/cubingpaper/knockback/KnockbackConfig.java
++++ b/src/main/java/top/speedcubing/cubingpaper/knockback/KnockbackConfig.java
+@@ -105,6 +105,9 @@ public class KnockbackConfig {
+         profile.setAddVertical(config.getDouble(path + ".add-vertical", 0.0D));
+         profile.setAbsolute(config.getBoolean(path + ".absolute", false));
+         profile.setClientSprint(config.getBoolean(path + ".client-sprint", false));
++        profile.setLookBlend(config.getDouble(path + ".look-blend", 0.0D));
++        profile.setRangeStart(config.getDouble(path + ".range-start", 3.0D));
++        profile.setRangeReduction(config.getDouble(path + ".range-reduction", 0.0D));
+         profile.setRodHorizontal(config.getDouble(path + ".projectiles.rod.horizontal", 0.4D));
+         profile.setRodVertical(config.getDouble(path + ".projectiles.rod.vertical", 0.4D));
+         profile.setArrowHorizontal(config.getDouble(path + ".projectiles.arrow.horizontal", 0.4D));
+-- 
+2.56.1.windows.1
+

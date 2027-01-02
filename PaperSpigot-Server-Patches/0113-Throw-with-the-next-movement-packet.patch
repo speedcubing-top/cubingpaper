@@ -1,0 +1,167 @@
+From b9518cbf49d2e0210f9694267cde467114b29242 Mon Sep 17 00:00:00 2001
+From: HaeImAlan <me@haeimalan.com>
+Date: Thu, 31 Dec 2026 20:17:32 +0800
+Subject: [PATCH] Throw with the next movement packet
+
+A 1.8 client sends a click before that tick's movement packet, so potions, pearls and other throws, rod casts and
+bow shots left with the aim of the tick before. With throwWithNextMovement enabled in cubing.yml, the click waits
+for that packet and takes its aim, from where the player stood when clicking: released after the move, a potion
+starts a tick of running further on and no longer meets a player who runs into it. It is off by default. Players
+who send no movement (server-side bots, an idle newer client) are not delayed, and nothing waits more than three
+ticks.
+
+diff --git a/src/main/java/net/minecraft/server/PlayerConnection.java b/src/main/java/net/minecraft/server/PlayerConnection.java
+index 0391a077..01669003 100644
+--- a/src/main/java/net/minecraft/server/PlayerConnection.java
++++ b/src/main/java/net/minecraft/server/PlayerConnection.java
+@@ -73,6 +73,15 @@ public class PlayerConnection implements PacketListenerPlayIn, IUpdatePlayerList
+     public EntityPlayer player;
+     private int e;
+     private int f;
++    // CubingPaper start - Throw with the next movement packet
++    private static final int RECENT_MOVEMENT_TICKS = 3, MAX_HELD_TICKS = 3;
++    private Packet<PacketListenerPlayIn> heldThrow;
++    private ItemStack heldThrowItem;
++    private World heldThrowWorld;
++    private int heldThrowTick;
++    private int movementTick = -100;
++    private boolean releasingThrow;
++    // CubingPaper end
+     private int g;
+     private boolean h;
+     // CubingPaper start - Improve keepalive ping system (from Paper)
+@@ -137,6 +146,8 @@ public class PlayerConnection implements PacketListenerPlayIn, IUpdatePlayerList
+     public void c() {
+         this.h = false;
+         ++this.e;
++        // CubingPaper - Throw with the next movement packet: none came
++        if (this.heldThrow != null && MinecraftServer.currentTick - this.heldThrowTick >= MAX_HELD_TICKS) this.releaseThrow();
+         this.minecraftServer.methodProfiler.a("keepAlive");
+         if ((long) this.e - this.k >= KEEPALIVE_INTERVAL_TICKS) { // CubingPaper - Improve keepalive ping system
+             this.k = (long) this.e;
+@@ -221,8 +232,61 @@ public class PlayerConnection implements PacketListenerPlayIn, IUpdatePlayerList
+         return !Doubles.isFinite(packetplayinflying.a()) || !Doubles.isFinite(packetplayinflying.b()) || !Doubles.isFinite(packetplayinflying.c()) || !Floats.isFinite(packetplayinflying.e()) || !Floats.isFinite(packetplayinflying.d());
+     }
+ 
++    // CubingPaper start - Throw with the next movement packet
++    // A 1.8 client sends a click before that tick's movement packet, so acting on it at once launches with the aim of
++    // the tick before. A throw is kept until that packet: it takes the packet's aim, from where the player stood when
++    // clicking. Players whose movement has not just arrived (bots, an idle newer client) are not delayed, and nothing
++    // waits over MAX_HELD_TICKS.
+     public void a(PacketPlayInFlying packetplayinflying) {
+         PlayerConnectionUtils.ensureMainThread(packetplayinflying, this, this.player.u());
++        if (this.heldThrow != null && packetplayinflying.h() && this.checkMovement && !this.b(packetplayinflying)) {
++            this.player.yaw = packetplayinflying.d();
++            this.player.pitch = packetplayinflying.e();
++        }
++        // before the move: a potion thrown from a tick further on leaves a running thrower behind
++        this.releaseThrow();
++        this.handleMovement(packetplayinflying);
++        this.movementTick = MinecraftServer.currentTick;
++    }
++
++    private static boolean isThrown(ItemStack item) {
++        if (item == null) return false;
++        Item type = item.getItem();
++        return type == Items.ENDER_PEARL || type == Items.SNOWBALL || type == Items.EGG || type == Items.EXPERIENCE_BOTTLE
++                || type == Items.FISHING_ROD || type == Items.FIRE_CHARGE
++                || type == Items.POTION && (item.getData() & 16384) != 0; // splash
++    }
++
++    private boolean holdThrow(Packet<PacketListenerPlayIn> packet) {
++        if (!top.speedcubing.cubingpaper.CubingPaperConfig.throwWithNextMovement || this.releasingThrow
++                || MinecraftServer.currentTick - this.movementTick > RECENT_MOVEMENT_TICKS) return false;
++        this.heldThrow = packet;
++        this.heldThrowItem = this.player.inventory.getItemInHand();
++        this.heldThrowWorld = this.player.world;
++        this.heldThrowTick = MinecraftServer.currentTick;
++        return true;
++    }
++
++    // also called before any later packet that depends on the hand, so that the order of a player's actions holds
++    private void releaseThrow() {
++        Packet<PacketListenerPlayIn> packet = this.heldThrow;
++        if (packet == null) return;
++        this.heldThrow = null;
++        // the player was moved to another world or given other items while it waited: the click was not for these
++        if (this.player.inventory.getItemInHand() != this.heldThrowItem || this.player.world != this.heldThrowWorld) {
++            this.player.updateInventory(this.player.defaultContainer);
++            return;
++        }
++        this.releasingThrow = true;
++        try {
++            packet.a(this);
++        } finally {
++            this.releasingThrow = false;
++        }
++    }
++
++    private void handleMovement(PacketPlayInFlying packetplayinflying) {
++        // CubingPaper end
+         if (this.b(packetplayinflying)) {
+             this.disconnect("Invalid move packet received");
+         } else {
+@@ -588,6 +652,13 @@ public class PlayerConnection implements PacketListenerPlayIn, IUpdatePlayerList
+     public void a(PacketPlayInBlockDig packetplayinblockdig) {
+         PlayerConnectionUtils.ensureMainThread(packetplayinblockdig, this, this.player.u());
+         if (this.player.dead) return; // CraftBukkit
++        // CubingPaper start - Throw with the next movement packet: a bow looses its arrow on release
++        this.releaseThrow();
++        if (packetplayinblockdig.c() == PacketPlayInBlockDig.EnumPlayerDigType.RELEASE_USE_ITEM) {
++            ItemStack held = this.player.inventory.getItemInHand();
++            if (held != null && held.getItem() == Items.BOW && this.holdThrow(packetplayinblockdig)) return;
++        }
++        // CubingPaper end
+         WorldServer worldserver = this.minecraftServer.getWorldServer(this.player.dimension);
+         BlockPosition blockposition = packetplayinblockdig.a();
+ 
+@@ -681,6 +752,13 @@ public class PlayerConnection implements PacketListenerPlayIn, IUpdatePlayerList
+ 
+     public void a(PacketPlayInBlockPlace packetplayinblockplace) {
+         PlayerConnectionUtils.ensureMainThread(packetplayinblockplace, this, this.player.u());
++        // CubingPaper start - Throw with the next movement packet: 255 is a use of the held item, not on a block
++        this.releaseThrow();
++        if (packetplayinblockplace.getFace() == 255 && !this.player.dead
++                && isThrown(this.player.inventory.getItemInHand()) && this.holdThrow(packetplayinblockplace)) {
++            return;
++        }
++        // CubingPaper end
+         WorldServer worldserver = this.minecraftServer.getWorldServer(this.player.dimension);
+         boolean throttled = false;
+         // PaperSpigot - Allow disabling the player interaction limiter
+@@ -967,6 +1045,7 @@ public class PlayerConnection implements PacketListenerPlayIn, IUpdatePlayerList
+         // CraftBukkit start
+         if (this.player.dead) return;
+         PlayerConnectionUtils.ensureMainThread(packetplayinhelditemslot, this, this.player.u());
++        this.releaseThrow(); // CubingPaper - Throw with the next movement packet
+         if (packetplayinhelditemslot.a() >= 0 && packetplayinhelditemslot.a() < PlayerInventory.getHotbarSize()) {
+             PlayerItemHeldEvent event = new PlayerItemHeldEvent(this.getPlayer(), this.player.inventory.itemInHandIndex, packetplayinhelditemslot.a());
+             this.server.getPluginManager().callEvent(event);
+@@ -1482,6 +1561,7 @@ public class PlayerConnection implements PacketListenerPlayIn, IUpdatePlayerList
+     public void a(PacketPlayInWindowClick packetplayinwindowclick) {
+         if (this.player.dead) return; // CraftBukkit
+         PlayerConnectionUtils.ensureMainThread(packetplayinwindowclick, this, this.player.u());
++        this.releaseThrow(); // CubingPaper - Throw with the next movement packet
+         this.player.resetIdleTimer();
+         if (this.player.activeContainer.windowId == packetplayinwindowclick.a() && this.player.activeContainer.c(this.player)) {
+             boolean cancelled = this.player.isSpectator(); // CraftBukkit - see below if
+diff --git a/src/main/java/top/speedcubing/cubingpaper/CubingPaperConfig.java b/src/main/java/top/speedcubing/cubingpaper/CubingPaperConfig.java
+index 266a28fe..c114b229 100644
+--- a/src/main/java/top/speedcubing/cubingpaper/CubingPaperConfig.java
++++ b/src/main/java/top/speedcubing/cubingpaper/CubingPaperConfig.java
+@@ -138,6 +138,12 @@ public class CubingPaperConfig {
+         lagCompensatedPotions = getBoolean("lagCompensatedPotions", false);
+     }
+ 
++    // CubingPaper - Throw with the next movement packet
++    public static boolean throwWithNextMovement;
++    private static void throwWithNextMovement() {
++        throwWithNextMovement = getBoolean("throwWithNextMovement", false);
++    }
++
+     // CubingPaper - entities never block or push each other: skips the nearby-entity scan on every move and tick
+     public static boolean disableEntityCollisions;
+     private static void disableEntityCollisions() {
+-- 
+2.56.1.windows.1
+
